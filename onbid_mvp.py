@@ -18,8 +18,16 @@ TARGET_YIELD = 0.075            # 목표 무대출 연 수익률 7.5%
 ENTITY_TYPE = "INDIVIDUAL"      # "INDIVIDUAL"(개인) 또는 "CORP"(법인)
 REPAIR_RESERVE = 10_000_000     # 명도·수리·체납관리비 예비비 1,000만 원
 PRPT_DIV_CODES = ["0007", "0005", "0013"]  # 0007:압류(권리상세), 0005:기타일반, 0013:파산
-MAX_LIST_PAGES = 3              # 코드·수의계약별 최대 스캔 페이지(1페이지=100건)
+PAGE_SIZE = 100                 # 페이지당 건수 (반복 끊김 시 50으로 축소 가능)
+MAX_LIST_PAGES = 3              # 코드·수의계약별 최대 스캔 페이지
 MAX_DETAIL_CALLS = 30           # 1회 실행당 상세 조회 상한(일일 1,000건 한도 보호)
+
+# 네트워크 안정화 설정
+REQUEST_SLEEP = 0.8             # 호출 간 대기시간(초)
+TIMEOUT = (10, 35)              # (연결 제한시간, 응답 대기시간)
+MAX_RETRIES = 4                 # 연결 끊김/일시 오류 시 최대 재시도 횟수
+RETRY_BACKOFF = (2, 4, 8, 12)   # 재시도 대기시간(초)
+RETRYABLE_STATUS = {429, 500, 502, 503, 504}
 
 # =========================================================
 # 환경변수 & 인증키 로드 (공백·줄바꿈 자동 제거)
@@ -46,6 +54,7 @@ HEADERS = {
     ),
     "Accept": "application/json, text/plain, */*",
     "Accept-Language": "ko-KR,ko;q=0.9,en-US;q=0.8,en;q=0.7",
+    "Connection": "close",
 }
 
 LIST_URL = "https://apis.data.go.kr/B010003/OnbidRlstListSrvc2/getRlstCltrList2"
@@ -56,6 +65,10 @@ INCLUDE_CATS = ["근린", "상가", "업무", "오피스텔", "다가구", "다�
 EXCLUDE_EXACT = {"임야", "전", "답", "과수원", "묘지", "도로", "구거", "하천", "유지", "염전", "목장용지", "불용품"}
 DROP_KW = ["대지권미등기", "토지별도등기", "법정지상권", "분묘"]
 CHECK_KW = ["위반건축물", "임차권", "선순위", "대항력", "유치권", "가처분", "가등기", "교부청구", "HUG", "당해세"]
+
+
+def log(msg: str) -> None:
+    print(msg, flush=True)
 
 
 def build_key_candidates() -> tuple[list[tuple[str, str]], set[str]]:
@@ -111,6 +124,32 @@ def build_url(base_url: str, key_str: str, other_params: dict) -> str:
     return f"{base_url}?serviceKey={key_str}&{qs}" if qs else f"{base_url}?serviceKey={key_str}"
 
 
+def safe_get(url: str) -> requests.Response:
+    """RemoteDisconnected·Timeout·5xx/429 일시 오류에 대해 자동 재시도"""
+    last_err = None
+    for attempt in range(1, MAX_RETRIES + 2):
+        try:
+            resp = requests.get(url, headers=HEADERS, timeout=TIMEOUT)
+            if resp.status_code in RETRYABLE_STATUS and attempt <= MAX_RETRIES:
+                wait = RETRY_BACKOFF[min(attempt - 1, len(RETRY_BACKOFF) - 1)]
+                log(f"    [재시도 {attempt}/{MAX_RETRIES}] HTTP {resp.status_code} → {wait}초 대기 후 재호출")
+                time.sleep(wait)
+                continue
+            return resp
+        except (
+            requests.exceptions.ConnectionError,
+            requests.exceptions.Timeout,
+            requests.exceptions.ChunkedEncodingError,
+        ) as e:
+            last_err = e
+            if attempt > MAX_RETRIES:
+                break
+            wait = RETRY_BACKOFF[min(attempt - 1, len(RETRY_BACKOFF) - 1)]
+            log(f"    [재시도 {attempt}/{MAX_RETRIES}] 연결 끊김/지연({type(e).__name__}) → {wait}초 대기 후 재호출")
+            time.sleep(wait)
+    raise RuntimeError(f"재시도 {MAX_RETRIES}회 초과: {redact_key(str(last_err))}")
+
+
 def to_list(val) -> list:
     if isinstance(val, list):
         return val
@@ -139,7 +178,7 @@ def has_meaningful_text(val) -> bool:
     return s not in ("", "-", "없음", "해당없음", "해당사항없음", "해당 없음", "N/A", "null", "None")
 
 
-def parse_api_response(resp: requests.Response) -> tuple[str, list]:
+def parse_api_response(resp: requests.Response) -> tuple[str, list, int]:
     try:
         data = resp.json()
     except ValueError:
@@ -149,15 +188,16 @@ def parse_api_response(resp: requests.Response) -> tuple[str, list]:
     header = root.get("header") or root
     code = str(header.get("resultCode", ""))
     if code == "03":  # NODATA_ERROR (물건 0건)
-        return code, []
+        return code, [], 0
     if code not in ("00", "0000", ""):
         msg = redact_key(str(header.get("resultMsg", "")))
         raise RuntimeError(f"온비드 API 오류 [{code}]: {msg}")
 
     body = root.get("body") or {}
+    total_count = parse_int(body.get("totalCount"))
     items = body.get("items")
     raw_items = items.get("item") if isinstance(items, dict) else items
-    return code, to_list(raw_items)
+    return code, to_list(raw_items), total_count
 
 
 def probe_auth_mode() -> str:
@@ -165,7 +205,7 @@ def probe_auth_mode() -> str:
     seed = RAW_KEY or RAW_ENC_ENV or RAW_DEC_ENV
     was_encoded = bool(re.search(r"%[0-9A-Fa-f]{2}", seed))
     has_special = any(c in seed for c in "+/=")
-    print(
+    log(
         f"[키 진단] 길이={len(seed)} | %인코딩포함={was_encoded} | "
         f"특수문자(+/=)포함={has_special} | 공백제거={HAD_WHITESPACE} | "
         f"분리Secret사용={bool(RAW_ENC_ENV or RAW_DEC_ENV)} | 후보수={len(KEY_CANDIDATES)}"
@@ -181,31 +221,31 @@ def probe_auth_mode() -> str:
 
     for mode_name, key_str in KEY_CANDIDATES:
         url = build_url(LIST_URL, key_str, test_params)
-        resp = requests.get(url, headers=HEADERS, timeout=20)
+        try:
+            resp = safe_get(url)
+        except (RuntimeError, requests.exceptions.RequestException) as e:
+            log(f"[탐색 실패] {mode_name} → 연결 오류: {redact_key(str(e))}")
+            continue
+
         ctype = resp.headers.get("Content-Type", "")
         server = resp.headers.get("Server", "")
         if resp.status_code != 200:
             body_preview = redact_key(resp.text[:400]).replace("\n", " ")
-            print(f"[탐색 실패] {mode_name} → HTTP {resp.status_code} | Content-Type={ctype} | Server={server} | body={body_preview}")
+            log(f"[탐색 실패] {mode_name} → HTTP {resp.status_code} | Content-Type={ctype} | Server={server} | body={body_preview}")
             continue
         try:
-            code, items = parse_api_response(resp)
-            print(f"[탐색 성공] 자동 채택 방식 = {mode_name} (resultCode={code}, 샘플={len(items)}건)")
+            code, items, _ = parse_api_response(resp)
+            log(f"[탐색 성공] 자동 채택 방식 = {mode_name} (resultCode={code}, 샘플={len(items)}건)")
             return key_str
         except RuntimeError as e:
-            print(f"[탐색 실패] {mode_name} → HTTP 200이지만 API 거절: {e}")
+            log(f"[탐색 실패] {mode_name} → HTTP 200이지만 API 거절: {e}")
 
-    hint = (
-        "후보가 1개뿐이므로 Encoding/Decoding 차이 문제가 아닙니다. 승인 반영 대기·키 재복사·GitHub 해외 IP 차단 여부를 확인하세요."
-        if len(KEY_CANDIDATES) == 1
-        else "모든 Encoding/Decoding 방식이 거절되었습니다. 위 [탐색 실패] body 내용을 확인하세요(키 자체/승인 대기 vs 해외 IP 차단)."
-    )
-    raise RuntimeError(f"인증키 자동 탐색 실패: {hint}")
+    raise RuntimeError("인증키 자동 탐색 실패: 위 [탐색 실패] 로그 내용을 확인하세요.")
 
 
-def request_api(url: str, params: dict) -> tuple[str, list]:
+def request_api(url: str, params: dict) -> tuple[str, list, int]:
     full_url = build_url(url, ACTIVE_KEY_STR, params)
-    resp = requests.get(full_url, headers=HEADERS, timeout=20)
+    resp = safe_get(full_url)
     if resp.status_code != 200:
         body_preview = redact_key(resp.text[:600]).replace("\n", " ")
         raise RuntimeError(
@@ -216,12 +256,13 @@ def request_api(url: str, params: dict) -> tuple[str, list]:
 
 def fetch_list() -> list[dict]:
     collected = {}
+    failed_pages = 0
     for prpt_cd in PRPT_DIV_CODES:
         for pvct in ("N", "Y"):  # N: 일반입찰, Y: 수의계약가능
             for page in range(1, MAX_LIST_PAGES + 1):
                 params = {
                     "pageNo": page,
-                    "numOfRows": 100,
+                    "numOfRows": PAGE_SIZE,
                     "resultType": "json",
                     "prptDivCd": prpt_cd,
                     "pvctTrgtYn": pvct,
@@ -230,15 +271,28 @@ def fetch_list() -> list[dict]:
                     "lowstBidPrcStart": "1",
                     "lowstBidPrcEnd": str(MAX_MIN_BID - 1),
                 }
-                code, items = request_api(LIST_URL, params)
-                print(f"[목록] prpt={prpt_cd} pvct={pvct} page={page} → {len(items)}건 (code={code})")
+                time.sleep(REQUEST_SLEEP)
+                try:
+                    code, items, total_count = request_api(LIST_URL, params)
+                except Exception as e:
+                    failed_pages += 1
+                    log(f"[경고] prpt={prpt_cd} pvct={pvct} page={page} 건너뜀 → {redact_key(str(e))}")
+                    break
+
+                log(f"[목록] prpt={prpt_cd} pvct={pvct} page={page} → {len(items)}건 (전체 {total_count}건, code={code})")
                 if code == "03" or not items:
                     break
                 for it in items:
                     mng_no = str(it.get("cltrMngNo", "")).strip()
                     if mng_no and mng_no not in collected:
                         collected[mng_no] = it
-                time.sleep(0.25)
+
+                # 마지막 페이지 도달 시 불필요한 추가 호출 중단
+                if len(items) < PAGE_SIZE or (total_count > 0 and page * PAGE_SIZE >= total_count):
+                    break
+
+    if not collected and failed_pages > 0:
+        raise RuntimeError(f"목록 조회 실패 ({failed_pages}개 구간 오류, 수집 0건). 잠시 후 재실행하세요.")
     return list(collected.values())
 
 
@@ -284,13 +338,13 @@ def fetch_detail(cltr_mng_no: str, pbct_cdtn_no: str) -> dict:
     }
     if pbct_cdtn_no:
         params["pbctCdtnNo"] = pbct_cdtn_no
-    code, items = request_api(DETAIL_URL, params)
+    code, items, _ = request_api(DETAIL_URL, params)
     return items[0] if (code != "03" and items) else {}
 
 
 def analyze_item(item: dict, d: dict) -> dict | None:
     paps_list = to_list(d.get("papsInf"))
-    paps = paps_list[0] if paps_list else {}
+    paps = paps_list[0] if paps_list and isinstance(paps_list[0], dict) else {}
 
     mng_no = str(item.get("cltrMngNo", "")).strip()
     prpt_cd = str(item.get("prptDivCd", ""))
@@ -331,7 +385,7 @@ def analyze_item(item: dict, d: dict) -> dict | None:
     if has_meaningful_text(purr_qlfc):
         reasons.append("매수인자격/선순위전세권")
 
-    unerasable = [x for x in to_list(d.get("dtbtRqrMtrsList")) if str(x.get("ersrPsblYn", "")).upper() == "N"]
+    unerasable = [x for x in to_list(d.get("dtbtRqrMtrsList")) if isinstance(x, dict) and str(x.get("ersrPsblYn", "")).upper() == "N"]
     if unerasable:
         reasons.append(f"말소불가배분({len(unerasable)}건)")
     if str(item.get("crtnYn", "")).upper() == "Y":
@@ -353,8 +407,8 @@ def analyze_item(item: dict, d: dict) -> dict | None:
         else "PASS (등기부·명세서 원문확인 필수)"
     )
 
-    ocpy_list = to_list(d.get("ocpyRelList"))
-    leas_list = to_list(d.get("leasInfList"))
+    ocpy_list = [x for x in to_list(d.get("ocpyRelList")) if isinstance(x, dict)]
+    leas_list = [x for x in to_list(d.get("leasInfList")) if isinstance(x, dict)]
     ocpy_rent = sum(parse_int(x.get("rntAmt")) for x in ocpy_list)
     ocpy_dep = sum(parse_int(x.get("acpmGrteeAmt")) for x in ocpy_list)
     leas_rent = sum(parse_int(x.get("mthrAmt")) for x in leas_list)
@@ -376,7 +430,7 @@ def analyze_item(item: dict, d: dict) -> dict | None:
     max_bid = int(round((((monthly_rent * 12) / TARGET_YIELD) + deposit - REPAIR_RESERVE) / (1 + tax_rate), -5))
 
     apsl_list = to_list(d.get("apslEvlClgList"))
-    apsl_url = str(apsl_list[0].get("urlAdr") or "") if apsl_list else ""
+    apsl_url = str(apsl_list[0].get("urlAdr") or "") if (apsl_list and isinstance(apsl_list[0], dict)) else ""
     onbid_url = f"https://www.onbid.co.kr/op/cta/cltrdtl/collateralDetailMoveableAssetsList.do?searchCltrMnmtNo={urllib.parse.quote(mng_no)}"
 
     return {
@@ -405,7 +459,7 @@ def analyze_item(item: dict, d: dict) -> dict | None:
 
 def send_email(df: pd.DataFrame, xlsx_path: Path):
     if not (SMTP_USER and SMTP_PASS and MAIL_TO):
-        print("[안내] Gmail Secret 미설정으로 메일 발송은 건너뛰고 엑셀 파일만 저장합니다.")
+        log("[안내] Gmail Secret 미설정으로 메일 발송은 건너뛰고 엑셀 파일만 저장합니다.")
         return
 
     msg = EmailMessage()
@@ -432,7 +486,7 @@ def send_email(df: pd.DataFrame, xlsx_path: Path):
     with smtplib.SMTP_SSL("smtp.gmail.com", 465) as smtp:
         smtp.login(SMTP_USER, SMTP_PASS)
         smtp.send_message(msg)
-    print(f"[완료] {MAIL_TO} 주소로 이메일 발송 성공!")
+    log(f"[완료] {MAIL_TO} 주소로 이메일 발송 성공!")
 
 
 def main():
@@ -442,30 +496,30 @@ def main():
     seen = set(json.loads(SEEN_FILE.read_text(encoding="utf-8"))) if SEEN_FILE.exists() else set()
     rows = fetch_list()
     candidates = filter_candidates(rows, seen)
-    print(f"[필터] 전체 {len(rows)}건 중 상세조회 대상 {len(candidates)}건")
+    log(f"[필터] 전체 {len(rows)}건 중 상세조회 대상 {len(candidates)}건")
 
     results = []
     for idx, item in enumerate(candidates, 1):
         mng_no = str(item.get("cltrMngNo", ""))
         cond_no = str(item.get("pbctCdtnNo", ""))
-        print(f"  ({idx}/{len(candidates)}) 상세조회: {mng_no}")
+        log(f"  ({idx}/{len(candidates)}) 상세조회: {mng_no}")
+        time.sleep(REQUEST_SLEEP)
         try:
             detail = fetch_detail(mng_no, cond_no)
             analyzed = analyze_item(item, detail)
             if analyzed:
                 results.append(analyzed)
         except Exception as e:
-            print(f"    [건너뜀] {mng_no}: {e}")
-        time.sleep(0.25)
+            log(f"    [건너뜀] {mng_no}: {redact_key(str(e))}")
 
     if not results:
-        print("조건 충족 신규 물건 없음.")
+        log("조건 충족 신규 물건 없음.")
         return
 
     df = pd.DataFrame(results).sort_values(by=["추정연수익률(%)", "할인율(%)"], ascending=[False, False])
     xlsx_path = Path("onbid_cashflow_under500m.xlsx")
     df.to_excel(xlsx_path, index=False)
-    print(f"[저장] {xlsx_path} ({len(df)}건)")
+    log(f"[저장] {xlsx_path} ({len(df)}건)")
 
     send_email(df, xlsx_path)
 
