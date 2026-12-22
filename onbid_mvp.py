@@ -17,17 +17,36 @@ MIN_DISCOUNT_RATE = 20.0        # 감정가 대비 최소 20% 이상 할인
 TARGET_YIELD = 0.075            # 목표 무대출 연 수익률 7.5%
 ENTITY_TYPE = "INDIVIDUAL"      # "INDIVIDUAL"(개인) 또는 "CORP"(법인)
 REPAIR_RESERVE = 10_000_000     # 명도·수리·체납관리비 예비비 1,000만 원
-PRPT_DIV_CODES = ["0007", "0005", "0013"]  # 0007:압류(권리상세 제공), 0005:기타일반, 0013:파산
+PRPT_DIV_CODES = ["0007", "0005", "0013"]  # 0007:압류(권리상세), 0005:기타일반, 0013:파산
 MAX_LIST_PAGES = 3              # 코드·수의계약별 최대 스캔 페이지(1페이지=100건)
 MAX_DETAIL_CALLS = 30           # 1회 실행당 상세 조회 상한(일일 1,000건 한도 보호)
 
 # =========================================================
-# 환경변수 (GitHub Secrets에서 자동 주입됨)
+# 환경변수 & 인증키 로드 (공백·줄바꿈 자동 제거)
 # =========================================================
-SERVICE_KEY = os.environ["DATA_GO_KR_KEY"].strip()
+RAW_ENV_KEY = os.environ.get("DATA_GO_KR_KEY", "")
+RAW_KEY = re.sub(r"\s+", "", RAW_ENV_KEY)
+HAD_WHITESPACE = (RAW_ENV_KEY != RAW_KEY)
+
+RAW_ENC_ENV = re.sub(r"\s+", "", os.environ.get("DATA_GO_KR_KEY_ENC", ""))
+RAW_DEC_ENV = re.sub(r"\s+", "", os.environ.get("DATA_GO_KR_KEY_DEC", ""))
+
+if not (RAW_KEY or RAW_ENC_ENV or RAW_DEC_ENV):
+    raise SystemExit("DATA_GO_KR_KEY 환경변수가 비어 있습니다.")
+
 SMTP_USER = os.environ.get("SMTP_USER", "").strip()
 SMTP_PASS = os.environ.get("SMTP_PASS", "").replace(" ", "").strip()
 MAIL_TO = os.environ.get("MAIL_TO", "").strip()
+
+HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) "
+        "Chrome/126.0.0.0 Safari/537.36"
+    ),
+    "Accept": "application/json, text/plain, */*",
+    "Accept-Language": "ko-KR,ko;q=0.9,en-US;q=0.8,en;q=0.7",
+}
 
 LIST_URL = "https://apis.data.go.kr/B010003/OnbidRlstListSrvc2/getRlstCltrList2"
 DETAIL_URL = "https://apis.data.go.kr/B010003/OnbidRlstDtlSrvc2/getRlstDtlInf2"
@@ -37,6 +56,59 @@ INCLUDE_CATS = ["근린", "상가", "업무", "오피스텔", "다가구", "다�
 EXCLUDE_EXACT = {"임야", "전", "답", "과수원", "묘지", "도로", "구거", "하천", "유지", "염전", "목장용지", "불용품"}
 DROP_KW = ["대지권미등기", "토지별도등기", "법정지상권", "분묘"]
 CHECK_KW = ["위반건축물", "임차권", "선순위", "대항력", "유치권", "가처분", "가등기", "교부청구", "HUG", "당해세"]
+
+
+def build_key_candidates() -> tuple[list[tuple[str, str]], set[str]]:
+    """Encoding/Decoding 전송 후보 목록(중복 제거) 및 로그 마스킹용 토큰 집합 생성"""
+    seed = RAW_KEY or RAW_ENC_ENV or RAW_DEC_ENV
+    was_encoded = bool(re.search(r"%[0-9A-Fa-f]{2}", seed))
+
+    dec_base = RAW_DEC_ENV or (urllib.parse.unquote(seed) if was_encoded else seed)
+    enc_base = RAW_ENC_ENV or (seed if was_encoded else urllib.parse.quote(dec_base, safe=""))
+
+    raw_candidates = [
+        ("1_Encoding키_그대로전송", enc_base),
+        ("2_Encoding키_전체인코딩", urllib.parse.quote(dec_base, safe="")),
+        ("3_Encoding키_등호유지", urllib.parse.quote(dec_base, safe="=")),
+        ("4_Decoding키_그대로전송", dec_base),
+    ]
+    if RAW_KEY:
+        raw_candidates.append(("5_Secret원문_이중인코딩확인", urllib.parse.quote(RAW_KEY, safe="")))
+
+    seen_vals = set()
+    unique = []
+    redact_tokens = set()
+    for name, val in raw_candidates:
+        if val:
+            redact_tokens.add(val)
+            redact_tokens.add(val.lower())
+            redact_tokens.add(val.upper())
+            if val not in seen_vals:
+                seen_vals.add(val)
+                unique.append((name, val))
+    for base in (RAW_KEY, RAW_ENC_ENV, RAW_DEC_ENV, dec_base, enc_base):
+        if base:
+            redact_tokens.add(base)
+    return unique, {t for t in redact_tokens if len(t) >= 8}
+
+
+KEY_CANDIDATES, REDACT_TOKENS = build_key_candidates()
+ACTIVE_KEY_STR = ""
+
+
+def redact_key(text: str) -> str:
+    if not text:
+        return ""
+    masked = text
+    for secret in sorted(REDACT_TOKENS, key=len, reverse=True):
+        masked = masked.replace(secret, "***")
+    return masked
+
+
+def build_url(base_url: str, key_str: str, other_params: dict) -> str:
+    """serviceKey를 requests가 재인코딩하지 못하도록 쿼리스트링에 직접 조립"""
+    qs = urllib.parse.urlencode(other_params)
+    return f"{base_url}?serviceKey={key_str}&{qs}" if qs else f"{base_url}?serviceKey={key_str}"
 
 
 def to_list(val) -> list:
@@ -71,8 +143,7 @@ def parse_api_response(resp: requests.Response) -> tuple[str, list]:
     try:
         data = resp.json()
     except ValueError:
-        print("[응답 원문 일부]", resp.text[:500])
-        raise RuntimeError(f"JSON이 아닌 응답을 받았습니다 (HTTP {resp.status_code}).")
+        raise RuntimeError(f"JSON 아님 (HTTP {resp.status_code}): {redact_key(resp.text[:500])}")
 
     root = data.get("response", data)
     header = root.get("header") or root
@@ -80,12 +151,67 @@ def parse_api_response(resp: requests.Response) -> tuple[str, list]:
     if code == "03":  # NODATA_ERROR (물건 0건)
         return code, []
     if code not in ("00", "0000", ""):
-        raise RuntimeError(f"온비드 API 오류 [{code}]: {header.get('resultMsg', '')}")
+        msg = redact_key(str(header.get("resultMsg", "")))
+        raise RuntimeError(f"온비드 API 오류 [{code}]: {msg}")
 
     body = root.get("body") or {}
     items = body.get("items")
     raw_items = items.get("item") if isinstance(items, dict) else items
     return code, to_list(raw_items)
+
+
+def probe_auth_mode() -> str:
+    """포털 안내에 따라 Encoding/Decoding 후보 중 실제 구동되는 키 전송 방식을 자동 탐지"""
+    seed = RAW_KEY or RAW_ENC_ENV or RAW_DEC_ENV
+    was_encoded = bool(re.search(r"%[0-9A-Fa-f]{2}", seed))
+    has_special = any(c in seed for c in "+/=")
+    print(
+        f"[키 진단] 길이={len(seed)} | %인코딩포함={was_encoded} | "
+        f"특수문자(+/=)포함={has_special} | 공백제거={HAD_WHITESPACE} | "
+        f"분리Secret사용={bool(RAW_ENC_ENV or RAW_DEC_ENV)} | 후보수={len(KEY_CANDIDATES)}"
+    )
+
+    test_params = {
+        "pageNo": 1,
+        "numOfRows": 1,
+        "resultType": "json",
+        "prptDivCd": "0007",
+        "pvctTrgtYn": "N",
+    }
+
+    for mode_name, key_str in KEY_CANDIDATES:
+        url = build_url(LIST_URL, key_str, test_params)
+        resp = requests.get(url, headers=HEADERS, timeout=20)
+        ctype = resp.headers.get("Content-Type", "")
+        server = resp.headers.get("Server", "")
+        if resp.status_code != 200:
+            body_preview = redact_key(resp.text[:400]).replace("\n", " ")
+            print(f"[탐색 실패] {mode_name} → HTTP {resp.status_code} | Content-Type={ctype} | Server={server} | body={body_preview}")
+            continue
+        try:
+            code, items = parse_api_response(resp)
+            print(f"[탐색 성공] 자동 채택 방식 = {mode_name} (resultCode={code}, 샘플={len(items)}건)")
+            return key_str
+        except RuntimeError as e:
+            print(f"[탐색 실패] {mode_name} → HTTP 200이지만 API 거절: {e}")
+
+    hint = (
+        "후보가 1개뿐이므로 Encoding/Decoding 차이 문제가 아닙니다. 승인 반영 대기·키 재복사·GitHub 해외 IP 차단 여부를 확인하세요."
+        if len(KEY_CANDIDATES) == 1
+        else "모든 Encoding/Decoding 방식이 거절되었습니다. 위 [탐색 실패] body 내용을 확인하세요(키 자체/승인 대기 vs 해외 IP 차단)."
+    )
+    raise RuntimeError(f"인증키 자동 탐색 실패: {hint}")
+
+
+def request_api(url: str, params: dict) -> tuple[str, list]:
+    full_url = build_url(url, ACTIVE_KEY_STR, params)
+    resp = requests.get(full_url, headers=HEADERS, timeout=20)
+    if resp.status_code != 200:
+        body_preview = redact_key(resp.text[:600]).replace("\n", " ")
+        raise RuntimeError(
+            f"HTTP {resp.status_code} 오류 | Content-Type={resp.headers.get('Content-Type')} | body={body_preview}"
+        )
+    return parse_api_response(resp)
 
 
 def fetch_list() -> list[dict]:
@@ -94,7 +220,6 @@ def fetch_list() -> list[dict]:
         for pvct in ("N", "Y"):  # N: 일반입찰, Y: 수의계약가능
             for page in range(1, MAX_LIST_PAGES + 1):
                 params = {
-                    "serviceKey": SERVICE_KEY,
                     "pageNo": page,
                     "numOfRows": 100,
                     "resultType": "json",
@@ -103,11 +228,9 @@ def fetch_list() -> list[dict]:
                     "dspsMthodCd": "0001",        # 매각만 (임대 제외)
                     "alcYn": "N",                 # 지분물건 제외
                     "lowstBidPrcStart": "1",
-                    "lowstBidPrcEnd": str(MAX_MIN_BID),
+                    "lowstBidPrcEnd": str(MAX_MIN_BID - 1),
                 }
-                resp = requests.get(LIST_URL, params=params, timeout=20)
-                resp.raise_for_status()
-                code, items = parse_api_response(resp)
+                code, items = request_api(LIST_URL, params)
                 print(f"[목록] prpt={prpt_cd} pvct={pvct} page={page} → {len(items)}건 (code={code})")
                 if code == "03" or not items:
                     break
@@ -154,7 +277,6 @@ def filter_candidates(rows: list[dict], seen: set) -> list[dict]:
 
 def fetch_detail(cltr_mng_no: str, pbct_cdtn_no: str) -> dict:
     params = {
-        "serviceKey": SERVICE_KEY,
         "pageNo": 1,
         "numOfRows": 10,
         "resultType": "json",
@@ -162,9 +284,7 @@ def fetch_detail(cltr_mng_no: str, pbct_cdtn_no: str) -> dict:
     }
     if pbct_cdtn_no:
         params["pbctCdtnNo"] = pbct_cdtn_no
-    resp = requests.get(DETAIL_URL, params=params, timeout=20)
-    resp.raise_for_status()
-    code, items = parse_api_response(resp)
+    code, items = request_api(DETAIL_URL, params)
     return items[0] if (code != "03" and items) else {}
 
 
@@ -189,7 +309,6 @@ def analyze_item(item: dict, d: dict) -> dict | None:
     appraised = item["_appraised"]
     discount = item["_discount"]
 
-    # 권리 텍스트 종합 (0007 압류재산 상세 항목 반영)
     dspl_vld = str(d.get("dsplVldCont") or "")
     purr_qlfc = str(d.get("purrQlfcCont") or "")
     pytn_mtrs = str(d.get("pytnMtrsCont") or "")
@@ -202,7 +321,7 @@ def analyze_item(item: dict, d: dict) -> dict | None:
     all_txt = " ".join([name, dspl_vld, purr_qlfc, pytn_mtrs, ersr_excl, stty_ebr, etc_smry, utlz, icdl, cltr_etc])
 
     if any(k in all_txt for k in DROP_KW) or has_meaningful_text(stty_ebr):
-        return None  # 치명적 특수권리 자동 제외(DROP)
+        return None
 
     reasons = []
     if has_meaningful_text(dspl_vld):
@@ -234,7 +353,6 @@ def analyze_item(item: dict, d: dict) -> dict | None:
         else "PASS (등기부·명세서 원문확인 필수)"
     )
 
-    # 실제 임대료/보증금 확인 (점유관계 → 임대차정보 순, 없으면 보수적 가정치)
     ocpy_list = to_list(d.get("ocpyRelList"))
     leas_list = to_list(d.get("leasInfList"))
     ocpy_rent = sum(parse_int(x.get("rntAmt")) for x in ocpy_list)
@@ -252,7 +370,6 @@ def analyze_item(item: dict, d: dict) -> dict | None:
         deposit = monthly_rent * 15
         rent_src = "추정(벤치마크)"
 
-    # 취득세율 반영 연수익률 & 실행상한(Max Bid)
     tax_rate = 0.046 if is_commercial else (0.124 if ENTITY_TYPE == "CORP" else 0.013)
     cash_in = max(min_bid * (1 + tax_rate) + REPAIR_RESERVE - deposit, 10_000_000)
     est_yield = round((monthly_rent * 12) / cash_in * 100, 2)
@@ -319,6 +436,9 @@ def send_email(df: pd.DataFrame, xlsx_path: Path):
 
 
 def main():
+    global ACTIVE_KEY_STR
+    ACTIVE_KEY_STR = probe_auth_mode()
+
     seen = set(json.loads(SEEN_FILE.read_text(encoding="utf-8"))) if SEEN_FILE.exists() else set()
     rows = fetch_list()
     candidates = filter_candidates(rows, seen)
