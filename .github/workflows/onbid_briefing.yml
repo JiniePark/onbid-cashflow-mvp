@@ -30,10 +30,11 @@ jobs:
         run: python onbid_mvp.py
 
       - name: Upload Excel Backup
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: onbid-result-xlsx
-          path: onbid_cashflow_under500m.xlsx
+          path: onbid_*.xlsx
           if-no-files-found: ignore
 
       - name: Save seen_ids.json
