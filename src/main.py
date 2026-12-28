@@ -81,7 +81,6 @@ def main() -> None:
 
         prev = seen.get(cid)
         if prev and prev.get("last_min_bid", 0) > 0:
-            # 기존보다 최저가가 내려가거나 유찰이 늘어난 경우에만 재알림
             if lowst >= prev["last_min_bid"] and usbd <= prev.get("last_usbd_nft", 0):
                 continue
 
@@ -90,7 +89,7 @@ def main() -> None:
         it["usbdNft"] = usbd
         dedup[cid] = it
 
-    # 2) 전체 풀을 먼저 분류(classifier)한 뒤, 정상 버킷 우선으로 쿼터(60건) 배정
+    # 2) 전체 풀 선분류 후 정상 버킷 우선 쿼터(60건) 배정
     buckets = {
         "01_1차권역_유찰2~4회": [],
         "02_2차권역_유찰2~4회": [],
@@ -109,18 +108,13 @@ def main() -> None:
         it["비고"] = note
         buckets.setdefault(b, []).append(it)
 
-    print(
-        "[1차분류 풀] "
-        + " | ".join(f"{k}:{len(v)}" for k, v in buckets.items())
-    )
+    print("[1차분류 풀] " + " | ".join(f"{k}:{len(v)}" for k, v in buckets.items()))
 
-    # 정상 물건 우선 선별 (1차 -> 2차 -> 특수/위반 -> 비압류 -> 관찰 -> 이상격리 순)
     q_t1 = cfg["scan"].get("detail_quota_tier1", 30)
     q_t2 = cfg["scan"].get("detail_quota_tier2", 15)
     q_b = cfg["scan"].get("detail_quota_track_b", 15)
 
     selected = []
-    # 1차 권역 우선
     for b_name, quota in [
         ("01_1차권역_유찰2~4회", q_t1),
         ("02_2차권역_유찰2~4회", q_t2),
@@ -145,10 +139,8 @@ def main() -> None:
         print(f"  ({idx}/{len(selected)}) 상세·대장 조회: {cid}")
 
         detail = onbid.fetch_detail(cid, cond_no)
-        if detail:
-            # 상세 API에서 갱신된 주소·특이사항·위반 여부 반영
-            if detail.get("zadrNm"):
-                it["zadrNm"] = detail["zadrNm"]
+        if detail and detail.get("zadrNm"):
+            it["zadrNm"] = detail["zadrNm"]
 
         pnu = str(it.get("rdnmPnu") or detail.get("rdnmPnu") or "")
         bld_info = bld.check_building(pnu)
@@ -157,11 +149,10 @@ def main() -> None:
         it["bld_checked"] = bld_info["checked"]
         it["bld_mismatch"] = ("근린생활" in str(it.get("cltrUsgSclsCtgrNm") or "")) and ("주택" in bld_info["main_purps"])
 
-        # 건축물대장 위반건축물 반영해 버킷 재확인
         if it["bld_viol_yn"] == "Y" and it["시트분류"].startswith(("01_", "02_")):
             it["시트분류"] = "04_위반건축물_원상복구검토"
             it["유찰원인태그"] = "위반·용도 추정"
-            it["비고"] = "건축물대장 위반건축물 확인"
+            it["비고"] = f"건축물대장 위반건축물 확인 {it['비고']}"
 
         it.update(evaluate_cashflow_and_score(it, cfg))
         records.append({
