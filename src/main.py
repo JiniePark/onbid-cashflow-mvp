@@ -1,197 +1,241 @@
+# src/main.py
+# 온비드 v2.0 파이프라인 오케스트레이션
+# - 선분류 후 쿼터 배정 (상세조회 전 동일 공고 2건 상한 선적용)
+# - classifier.py / reporter.py 버킷 키 단일화
+# - 정상 발송 물건만 seen_ids.json 갱신 (이상치/보류 건 영구 누락 방지)
+
+from __future__ import annotations
+
 import json
 import os
+import sys
+import traceback
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-import pandas as pd
+from typing import Any, Dict, List
+
 import yaml
 
-from src.bld_registry_client import BldRegistryClient
-from src.classifier import classify_item
-from src.onbid_client import OnbidClient
-from src.reporter import SHEET_ORDER, build_email, save_excel, send_mail
-from src.valuation import evaluate_cashflow_and_score
+# src/ 내부 모듈 임포트 (루트에서 python onbid_mvp.py 실행 시 경로 보장)
+ROOT_DIR = Path(__file__).resolve().parent.parent
+if str(ROOT_DIR) not in sys.path:
+    sys.path.insert(0, str(ROOT_DIR))
+SRC_DIR = Path(__file__).resolve().parent
+if str(SRC_DIR) not in sys.path:
+    sys.path.insert(0, str(SRC_DIR))
+
+from classifier import apply_per_notice_cap, classify_item  # noqa: E402
+from onbid_client import OnbidClient  # noqa: E402
+from reporter import (  # noqa: E402
+    build_email_html,
+    export_excel_report,
+    send_briefing_email,
+)
+from valuation import evaluate_item  # noqa: E402
 
 KST = timezone(timedelta(hours=9))
-SEEN_PATH = Path("seen_ids.json")
+SEEN_FILE = ROOT_DIR / "seen_ids.json"
+CONFIG_FILE = ROOT_DIR / "config.yaml"
+
+ALL_BUCKETS = [
+    "01_1차권역_유찰2~4회",
+    "02_2차권역_유찰2~4회",
+    "03_비압류_신탁_별도트랙",
+    "04_위반건축물_원상복구검토",
+    "05_특수권리_지료검토",
+    "06_관찰군_0~1회_5회+",
+    "99_가격일정_이상검증",
+]
 
 
-def load_seen() -> dict:
-    if not SEEN_PATH.exists():
+def load_config() -> Dict[str, Any]:
+    if CONFIG_FILE.exists():
+        with open(CONFIG_FILE, "r", encoding="utf-8") as f:
+            return yaml.safe_load(f) or {}
+    return {}
+
+
+def load_seen_ids() -> Dict[str, Any]:
+    if not SEEN_FILE.exists():
         return {}
-    raw = json.loads(SEEN_PATH.read_text(encoding="utf-8"))
-    if isinstance(raw, list):
-        return {str(k): {"last_min_bid": 0, "last_usbd_nft": 0, "last_seen_dt": ""} for k in raw}
-    out = {}
-    for k, v in raw.items():
-        if isinstance(v, dict):
-            out[str(k)] = v
-        else:
-            out[str(k)] = {"last_min_bid": int(v or 0), "last_usbd_nft": 0, "last_seen_dt": ""}
-    return out
-
-
-def _parse_lowst(it: dict) -> float:
-    raw = str(it.get("lowstBidPrcIndctCont") or it.get("lowstBidPrc") or "0").replace(",", "").strip()
     try:
-        return float(raw) if raw and "비공개" not in raw else 0.0
+        data = json.loads(SEEN_FILE.read_text(encoding="utf-8"))
+        # 구버전(list) 호환 처리
+        if isinstance(data, list):
+            return {str(k): {"last_min_bid": 0, "last_usbd_nft": -1} for k in data}
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def save_seen_ids(seen: Dict[str, Any]) -> None:
+    SEEN_FILE.write_text(
+        json.dumps(seen, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+
+
+def should_process(item: Dict[str, Any], seen: Dict[str, Any]) -> bool:
+    """신규 물건이거나, 이전 대비 추가 유찰·최저가 하락이 발생한 경우에만 재처리"""
+    cltr_no = str(item.get("cltrMngNo") or item.get("CLTR_MNMT_NO") or item.get("onbidCltrno") or "").strip()
+    if not cltr_no:
+        return False
+    prev = seen.get(cltr_no)
+    if not prev:
+        return True
+
+    try:
+        curr_bid = int(float(str(item.get("lowstBidPrcIndctCont") or item.get("MIN_BID_PRC") or 0).replace(",", "")))
     except ValueError:
-        return 0.0
+        curr_bid = 0
+    try:
+        curr_usbd = int(float(str(item.get("usbdNft") or item.get("USBD_NFT") or 0)))
+    except ValueError:
+        curr_usbd = 0
+
+    prev_bid = int(prev.get("last_min_bid", 0) or 0)
+    prev_usbd = int(prev.get("last_usbd_nft", -1) or -1)
+    return (curr_usbd > prev_usbd) or (0 < curr_bid < prev_bid)
 
 
 def main() -> None:
-    kst_now = datetime.now(KST)
-    cfg = yaml.safe_load(Path("config.yaml").read_text(encoding="utf-8"))
-    api_key = os.environ.get("DATA_GO_KR_KEY", "").strip()
-    if not api_key:
-        raise ValueError("DATA_GO_KR_KEY 환경변수가 비어 있습니다.")
+    now_kst = datetime.now(KST)
+    ts_str = now_kst.strftime("%Y-%m-%d %H:%M KST")
+    date_tag = now_kst.strftime("%Y%m%d")
 
-    max_detail = int(os.environ.get("MAX_DETAIL_CALLS") or 60)
-    if os.environ.get("MIN_CAP_RATE"):
-        cfg["valuation"]["target_cap_rate"] = float(os.environ["MIN_CAP_RATE"]) / 100.0
+    cfg = load_config()
+    dry_run = os.environ.get("DRY_RUN", "false").strip().lower() == "true"
+    per_notice_cap = int(cfg.get("per_notice_cap", 2))
+    top_n = int(cfg.get("top_n", 15))
+    max_detail_calls = int(os.environ.get("MAX_DETAIL_CALLS") or cfg.get("max_detail_calls", 60))
 
-    seen = load_seen()
-    onbid = OnbidClient(api_key)
-    bld = BldRegistryClient(api_key)
+    smtp_user = os.environ.get("SMTP_USER", "").strip()
+    smtp_pass = os.environ.get("SMTP_PASS", "").strip()
+    mail_to = (os.environ.get("OVERRIDE_MAIL_TO") or os.environ.get("MAIL_TO", "")).strip()
 
-    max_apsl = cfg["filter"]["max_appraisal_krw"]
-    raw_items = []
-    for prpt, pvct, pages in [
-        ("0007", "N", cfg["scan"]["list_pages_0007_normal"]),
-        ("0007", "Y", cfg["scan"]["list_pages_0007_pvct"]),
-        ("0005", "N", cfg["scan"]["list_pages_0005"]),
-        ("0013", "N", cfg["scan"]["list_pages_0013"]),
-    ]:
-        items = onbid.fetch_list(prpt, pvct, max_pages=pages, max_appraisal=max_apsl)
+    seen = load_seen_ids()
+    client = OnbidClient()
+
+    # 1) 목록 수집 (0007 압류 우선 + 0005 비압류 + 0013 파산)
+    raw_items: List[Dict[str, Any]] = []
+    for prpt_cd, max_pages in [("0007", 30), ("0005", 4), ("0013", 2)]:
+        items = client.fetch_list(prpt_div_cd=prpt_cd, max_pages=max_pages)
         for it in items:
-            it["prptDivCd"] = prpt
-            it["pvctTrgtYn"] = pvct
-            raw_items.append(it)
+            it["_prpt_div_cd"] = prpt_cd
+        raw_items.extend(items)
 
-    # 1) 중복 제거 + 감정가 상한 + seen_ids 필터(신규 or 추가유찰/가격하락만 통과)
-    dedup = {}
+    # 2) 선분류 (1차 버킷 풀 구성)
+    pool: Dict[str, List[Dict[str, Any]]] = {k: [] for k in ALL_BUCKETS}
     for it in raw_items:
-        cid = str(it.get("cltrMngNo") or it.get("onbidCltrno") or "").strip()
-        if not cid:
+        if not should_process(it, seen):
             continue
-        lowst = _parse_lowst(it)
-        apsl = float(it.get("apslEvlAmt") or 0)
-        usbd = int(it.get("usbdNft") or 0)
-        if apsl <= 0 or apsl > max_apsl or lowst <= 0:
+        cls_res = classify_item(it, prpt_div_cd=str(it.get("_prpt_div_cd", "0007")))
+        bucket = cls_res["bucket"]
+        if bucket == "DROP":
             continue
+        it["_bucket"] = bucket
+        it["_reason"] = cls_res["reason"]
+        it["_tier"] = cls_res["tier"]
+        pool[bucket].append(it)
 
-        prev = seen.get(cid)
-        if prev and prev.get("last_min_bid", 0) > 0:
-            if lowst >= prev["last_min_bid"] and usbd <= prev.get("last_usbd_nft", 0):
-                continue
+    pool_summary = " | ".join(f"{k[:2]}:{len(v)}" for k, v in pool.items())
+    print(f"[1차분류 풀] {pool_summary}", flush=True)
 
-        it["관리번호"] = cid
-        it["lowstBidPrc"] = lowst
-        it["usbdNft"] = usbd
-        dedup[cid] = it
-
-    # 2) 전체 풀 선분류 후 정상 버킷 우선 쿼터(60건) 배정
-    buckets = {
-        "01_1차권역_유찰2~4회": [],
-        "02_2차권역_유찰2~4회": [],
-        "03_비압류_신탁_별도트랙": [],
-        "04_위반건축물_원상복구검토": [],
-        "05_특수권리_지료검토": [],
-        "06_관찰군_0~1회_5회+": [],
-        "99_가격일정_이상검증": [],
-    }
-    for it in dedup.values():
-        b, reason, note = classify_item(it, cfg)
-        if b == "DROP":
-            continue
-        it["시트분류"] = b
-        it["유찰원인태그"] = reason
-        it["비고"] = note
-        buckets.setdefault(b, []).append(it)
-
-    print("[1차분류 풀] " + " | ".join(f"{k}:{len(v)}" for k, v in buckets.items()))
-
-    q_t1 = cfg["scan"].get("detail_quota_tier1", 30)
-    q_t2 = cfg["scan"].get("detail_quota_tier2", 15)
-    q_b = cfg["scan"].get("detail_quota_track_b", 15)
-
-    selected = []
-    for b_name, quota in [
-        ("01_1차권역_유찰2~4회", q_t1),
-        ("02_2차권역_유찰2~4회", q_t2),
-        ("04_위반건축물_원상복구검토", 5),
-        ("05_특수권리_지료검토", 5),
-        ("03_비압류_신탁_별도트랙", q_b),
-        ("06_관찰군_0~1회_5회+", 10),
-        ("99_가격일정_이상검증", 5),
-    ]:
-        if len(selected) >= max_detail:
+    # 3) 동일 공고 2건 상한 선적용 후 상세조회 쿼터 배정 (총 max_detail_calls 이내)
+    quotas = [
+        ("01_1차권역_유찰2~4회", 30),
+        ("02_2차권역_유찰2~4회", 15),
+        ("03_비압류_신탁_별도트랙", 15),
+    ]
+    selected: List[Dict[str, Any]] = []
+    for b_name, q in quotas:
+        if len(selected) >= max_detail_calls:
             break
-        take = min(quota, max_detail - len(selected))
-        selected.extend(buckets.get(b_name, [])[:take])
+        capped_pool = apply_per_notice_cap(pool[b_name], cap=per_notice_cap)
+        take = min(q, max_detail_calls - len(selected))
+        selected.extend(capped_pool[:take])
 
-    print(f"[선별 완료] 상세조회·교차검증 대상 {len(selected)}/{max_detail}건")
+    # 남는 쿼터는 04/05/06 순으로 보충
+    if len(selected) < max_detail_calls:
+        for b_name in ("04_위반건축물_원상복구검토", "05_특수권리_지료검토", "06_관찰군_0~1회_5회+"):
+            remain = max_detail_calls - len(selected)
+            if remain <= 0:
+                break
+            capped_pool = apply_per_notice_cap(pool[b_name], cap=per_notice_cap)
+            selected.extend(capped_pool[:remain])
 
-    # 3) 상세 API + 건축물대장 교차검증
-    records = []
+    print(f"[선별 완료] 상세조회·교차검증 대상 {len(selected)}/{max_detail_calls}건 (동일 공고 상한 {per_notice_cap}건)", flush=True)
+
+    # 4) 상세 조회 + 평가 + 최종 버킷 적재
+    buckets: Dict[str, List[Dict[str, Any]]] = {k: [] for k in ALL_BUCKETS}
     for idx, it in enumerate(selected, 1):
-        cid = it["관리번호"]
+        cltr_no = str(it.get("cltrMngNo") or it.get("CLTR_MNMT_NO") or it.get("onbidCltrno") or "").strip()
         cond_no = str(it.get("pbctCdtnNo") or "")
-        print(f"  ({idx}/{len(selected)}) 상세·대장 조회: {cid}")
+        print(f"  ({idx}/{len(selected)}) 상세 조회: {cltr_no}", flush=True)
+        try:
+            detail = client.fetch_detail(cltr_no, cond_no)
+        except Exception as e:
+            print(f"    [상세조회 건너뜀] {cltr_no}: {e}", flush=True)
+            detail = {}
 
-        detail = onbid.fetch_detail(cid, cond_no)
-        if detail and detail.get("zadrNm"):
-            it["zadrNm"] = detail["zadrNm"]
+        row = evaluate_item(it, detail, cfg=cfg)
+        row["상태"] = it.get("_reason", "정상")
+        row["권역"] = it.get("_tier", "")
+        buckets[it["_bucket"]].append(row)
 
-        pnu = str(it.get("rdnmPnu") or detail.get("rdnmPnu") or "")
-        bld_info = bld.check_building(pnu)
-        it["bld_main_purps"] = bld_info["main_purps"]
-        it["bld_viol_yn"] = bld_info["viol_yn"]
-        it["bld_checked"] = bld_info["checked"]
-        it["bld_mismatch"] = ("근린생활" in str(it.get("cltrUsgSclsCtgrNm") or "")) and ("주택" in bld_info["main_purps"])
+    total_analyzed = sum(len(v) for v in buckets.values())
+    xlsx_path = str(ROOT_DIR / f"onbid_v2_{date_tag}.xlsx")
 
-        if it["bld_viol_yn"] == "Y" and it["시트분류"].startswith(("01_", "02_")):
-            it["시트분류"] = "04_위반건축물_원상복구검토"
-            it["유찰원인태그"] = "위반·용도 추정"
-            it["비고"] = f"건축물대장 위반건축물 확인 {it['비고']}"
-
-        it.update(evaluate_cashflow_and_score(it, cfg))
-        records.append({
-            "관리번호": cid,
-            "물건명": it.get("onbidCltrNm", ""),
-            "재산유형": it.get("prptDivNm", ""),
-            "시도": it.get("lctnSdnm", ""),
-            "시군구": it.get("lctnSggnm", ""),
-            "감정가(원)": int(float(it.get("apslEvlAmt") or 0)),
-            "최저입찰가(원)": int(it["lowstBidPrc"]),
-            "유찰횟수": int(it.get("usbdNft") or 0),
-            "입찰시작일": str(it.get("cltrBidBgngDt") or "")[:8],
-            "건축물대장_주용도": it["bld_main_purps"],
-            "위반여부": it["bld_viol_yn"],
-            "용도불일치": it["bld_mismatch"],
-            "시트분류": it["시트분류"],
-            "유찰원인태그": it["유찰원인태그"],
-            "비고": it["비고"],
-            "예상월세(원)": it["예상월세(원)"],
-            "개인_CapRate(%)": it["개인_CapRate(%)"],
-            "법인_CapRate(%)": it["법인_CapRate(%)"],
-            "실행상한_MaxBid(법인)": it["실행상한_MaxBid(법인)"],
-            "종합점수(100)": it["종합점수(100)"],
-        })
-
-    df_all = (
-        pd.DataFrame(records)
-        if records
-        else pd.DataFrame(columns=["관리번호", "최저입찰가(원)", "유찰횟수", "시트분류", "종합점수(100)", "법인_CapRate(%)"])
+    # 5) Excel 생성 (9개 시트 + 원클릭 딥링크 6종)
+    _, top_df, summary_rows = export_excel_report(
+        buckets=buckets,
+        output_path=xlsx_path,
+        top_n=top_n,
+        per_notice_cap=per_notice_cap,
     )
-    summary_rows = [{"시트": sh, "건수": int((df_all["시트분류"] == sh).sum())} for sh in SHEET_ORDER]
-    summary_df = pd.DataFrame(summary_rows)
 
-    excel_path = save_excel(df_all, summary_df, kst_now)
-    subject, plain, html_body = build_email(summary_df, df_all, kst_now)
-    send_mail(subject, plain, html_body, attachment=excel_path)
+    # 6) 이메일 발송
+    if smtp_user and smtp_pass and mail_to:
+        subject = f"[온비드 v2 브리핑] {ts_str} | 총 {total_analyzed}건 (주목후보 {len(top_df)}건)"
+        html_body = build_email_html(
+            timestamp_str=ts_str,
+            total_count=total_analyzed,
+            top_df=top_df,
+            summary_rows=summary_rows,
+        )
+        send_briefing_email(
+            smtp_user=smtp_user,
+            smtp_pass=smtp_pass,
+            mail_to=mail_to,
+            subject=subject,
+            html_body=html_body,
+            attachment_path=xlsx_path,
+        )
+        print(f"[완료] 이메일 발송 성공 ({mail_to})", flush=True)
 
-    today_str = kst_now.strftime("%Y-%m-%d")
-    for cid, lowst, usbd in zip(df_all["관리번호"], df_all["최저입찰가(원)"], df_all["유찰횟수"]):
-        seen[str(cid)] = {"last_min_bid": int(lowst), "last_usbd_nft": int(usbd), "last_seen_dt": today_str}
-    SEEN_PATH.write_text(json.dumps(seen, ensure_ascii=False, indent=2), encoding="utf-8")
-    print(f"[완료] onbid_v2 실행 종료 (총 {len(df_all)}건, seen {len(seen)}건)")
+    # 7) seen_ids.json 갱신 (dry_run이 아니고, 이상검증(99) 버킷이 아닌 물건만 기록)
+    if not dry_run:
+        for b_name, rows in buckets.items():
+            if b_name == "99_가격일정_이상검증":
+                continue
+            for r in rows:
+                c_no = str(r.get("관리번호") or r.get("cltrMngNo") or "").strip()
+                if not c_no:
+                    continue
+                seen[c_no] = {
+                    "last_min_bid": int(r.get("최저가_원", 0) or 0),
+                    "last_usbd_nft": int(r.get("유찰횟수", 0) or 0),
+                    "last_seen_dt": date_tag,
+                }
+        save_seen_ids(seen)
+        print(f"[완료] onbid_v2 실행 종료 (총 {total_analyzed}건, seen {len(seen)}건)", flush=True)
+    else:
+        print(f"[완료] dry_run 모드 종료 (총 {total_analyzed}건, seen_ids 미갱신)", flush=True)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception:
+        traceback.print_exc()
+        sys.exit(1)
