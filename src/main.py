@@ -1,7 +1,8 @@
 # src/main.py
 # 온비드 v2.0 파이프라인 오케스트레이션
+# - DATA_GO_KR_KEY 환경변수 검증 및 OnbidClient(service_key) 전달
 # - 선분류 후 쿼터 배정 (상세조회 전 동일 공고 2건 상한 선적용)
-# - classifier.py / reporter.py 버킷 키 단일화
+# - classifier.py / reporter.py / valuation.py 버킷 키·컬럼명 단일화
 # - 정상 발송 물건만 seen_ids.json 갱신 (이상치/보류 건 영구 누락 방지)
 
 from __future__ import annotations
@@ -77,7 +78,9 @@ def save_seen_ids(seen: Dict[str, Any]) -> None:
 
 def should_process(item: Dict[str, Any], seen: Dict[str, Any]) -> bool:
     """신규 물건이거나, 이전 대비 추가 유찰·최저가 하락이 발생한 경우에만 재처리"""
-    cltr_no = str(item.get("cltrMngNo") or item.get("CLTR_MNMT_NO") or item.get("onbidCltrno") or "").strip()
+    cltr_no = str(
+        item.get("cltrMngNo") or item.get("CLTR_MNMT_NO") or item.get("onbidCltrno") or ""
+    ).strip()
     if not cltr_no:
         return False
     prev = seen.get(cltr_no)
@@ -85,7 +88,13 @@ def should_process(item: Dict[str, Any], seen: Dict[str, Any]) -> bool:
         return True
 
     try:
-        curr_bid = int(float(str(item.get("lowstBidPrcIndctCont") or item.get("MIN_BID_PRC") or 0).replace(",", "")))
+        curr_bid = int(
+            float(
+                str(item.get("lowstBidPrcIndctCont") or item.get("MIN_BID_PRC") or 0).replace(
+                    ",", ""
+                )
+            )
+        )
     except ValueError:
         curr_bid = 0
     try:
@@ -109,12 +118,16 @@ def main() -> None:
     top_n = int(cfg.get("top_n", 15))
     max_detail_calls = int(os.environ.get("MAX_DETAIL_CALLS") or cfg.get("max_detail_calls", 60))
 
+    service_key = os.environ.get("DATA_GO_KR_KEY", "").strip()
+    if not service_key:
+        raise ValueError("환경변수 DATA_GO_KR_KEY가 설정되지 않았습니다.")
+
     smtp_user = os.environ.get("SMTP_USER", "").strip()
     smtp_pass = os.environ.get("SMTP_PASS", "").strip()
     mail_to = (os.environ.get("OVERRIDE_MAIL_TO") or os.environ.get("MAIL_TO", "")).strip()
 
     seen = load_seen_ids()
-    client = OnbidClient()
+    client = OnbidClient(service_key)
 
     # 1) 목록 수집 (0007 압류 우선 + 0005 비압류 + 0013 파산)
     raw_items: List[Dict[str, Any]] = []
@@ -164,12 +177,17 @@ def main() -> None:
             capped_pool = apply_per_notice_cap(pool[b_name], cap=per_notice_cap)
             selected.extend(capped_pool[:remain])
 
-    print(f"[선별 완료] 상세조회·교차검증 대상 {len(selected)}/{max_detail_calls}건 (동일 공고 상한 {per_notice_cap}건)", flush=True)
+    print(
+        f"[선별 완료] 상세조회·교차검증 대상 {len(selected)}/{max_detail_calls}건 (동일 공고 상한 {per_notice_cap}건)",
+        flush=True,
+    )
 
     # 4) 상세 조회 + 평가 + 최종 버킷 적재
     buckets: Dict[str, List[Dict[str, Any]]] = {k: [] for k in ALL_BUCKETS}
     for idx, it in enumerate(selected, 1):
-        cltr_no = str(it.get("cltrMngNo") or it.get("CLTR_MNMT_NO") or it.get("onbidCltrno") or "").strip()
+        cltr_no = str(
+            it.get("cltrMngNo") or it.get("CLTR_MNMT_NO") or it.get("onbidCltrno") or ""
+        ).strip()
         cond_no = str(it.get("pbctCdtnNo") or "")
         print(f"  ({idx}/{len(selected)}) 상세 조회: {cltr_no}", flush=True)
         try:
