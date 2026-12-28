@@ -1,6 +1,7 @@
 # src/main.py
 # 온비드 v2.0 파이프라인 오케스트레이션
 # - DATA_GO_KR_KEY 환경변수 검증 및 OnbidClient(service_key) 전달
+# - fetch_list(prpt_div_cd=..., pvct_trgt_yn=..., max_pages=...) 필수 인자 완전 대응
 # - 선분류 후 쿼터 배정 (상세조회 전 동일 공고 2건 상한 선적용)
 # - classifier.py / reporter.py / valuation.py 버킷 키·컬럼명 단일화
 # - 정상 발송 물건만 seen_ids.json 갱신 (이상치/보류 건 영구 누락 방지)
@@ -130,11 +131,22 @@ def main() -> None:
     client = OnbidClient(service_key)
 
     # 1) 목록 수집 (0007 압류 우선 + 0005 비압류 + 0013 파산)
+    #    fetch_list(prpt_div_cd, pvct_trgt_yn, max_pages) 필수 인자 모두 전달
     raw_items: List[Dict[str, Any]] = []
-    for prpt_cd, max_pages in [("0007", 30), ("0005", 4), ("0013", 2)]:
-        items = client.fetch_list(prpt_div_cd=prpt_cd, max_pages=max_pages)
+    targets = [
+        ("0007", "N", 30),
+        ("0005", "N", 4),
+        ("0013", "N", 2),
+    ]
+    for prpt_cd, pvct_yn, max_pages in targets:
+        items = client.fetch_list(
+            prpt_div_cd=prpt_cd,
+            pvct_trgt_yn=pvct_yn,
+            max_pages=max_pages,
+        )
         for it in items:
             it["_prpt_div_cd"] = prpt_cd
+            it["_pvct_trgt_yn"] = pvct_yn
         raw_items.extend(items)
 
     # 2) 선분류 (1차 버킷 풀 구성)
@@ -192,6 +204,13 @@ def main() -> None:
         print(f"  ({idx}/{len(selected)}) 상세 조회: {cltr_no}", flush=True)
         try:
             detail = client.fetch_detail(cltr_no, cond_no)
+        except TypeError:
+            # fetch_detail(cltr_no) 1인자 시그니처 호환
+            try:
+                detail = client.fetch_detail(cltr_no)
+            except Exception as e:
+                print(f"    [상세조회 건너뜀] {cltr_no}: {e}", flush=True)
+                detail = {}
         except Exception as e:
             print(f"    [상세조회 건너뜀] {cltr_no}: {e}", flush=True)
             detail = {}
