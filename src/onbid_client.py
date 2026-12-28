@@ -47,7 +47,12 @@ class OnbidClient:
             try:
                 resp = self.session.get(url, timeout=self.timeout)
                 if resp.status_code in (401, 403):
-                    preview = resp.text[:200].replace("\n", " ").replace(self.enc_key, "***").replace(self.raw_key, "***")
+                    preview = (
+                        resp.text[:200]
+                        .replace("\n", " ")
+                        .replace(self.enc_key, "***")
+                        .replace(self.raw_key, "***")
+                    )
                     print(f"[인증오류] HTTP {resp.status_code} (재시도 중단): {preview}")
                     return "ERR", f"HTTP {resp.status_code}", [], 0
                 resp.raise_for_status()
@@ -59,7 +64,9 @@ class OnbidClient:
         print(f"[경고] 온비드 API 재시도 초과: {last_err}")
         return "ERR", last_err, [], 0
 
-    def fetch_list(self, prpt_div_cd: str, pvct_trgt_yn: str, max_pages: int = 1, max_appraisal: int = 500000000) -> List[dict]:
+    def fetch_list(
+        self, prpt_div_cd: str, pvct_trgt_yn: str, max_pages: int = 1, max_appraisal: int = 500000000
+    ) -> List[dict]:
         rows: List[dict] = []
         for page in range(1, max_pages + 1):
             params = {
