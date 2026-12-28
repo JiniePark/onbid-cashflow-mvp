@@ -142,7 +142,6 @@ def build_email(summary_df: pd.DataFrame, df_all: pd.DataFrame, kst_now: datetim
     top_cnt = len(top_df)
     subject = f"[온비드 v2 브리핑] {ts} KST | 총 {total_cnt}건 (주목후보 {top_cnt}건)"
 
-    # 1) 평문 요약
     lines = [
         f"■ 온비드 v2.0 주간 브리핑 ({ts} KST)",
         f"- 총 분석 건수: {total_cnt}건 / 주목후보 TOP: {top_cnt}건",
@@ -166,7 +165,6 @@ def build_email(summary_df: pd.DataFrame, df_all: pd.DataFrame, kst_now: datetim
     lines.append("※ 전체 9개 시트 및 세부 수치는 첨부된 엑셀 파일을 확인하세요.")
     plain = "\n".join(lines)
 
-    # 2) HTML 요약 (네이버·모바일 메일 호환 인라인 스타일)
     summary_rows_html = "".join(
         f"<tr>"
         f"<td style='padding:6px 10px;border:1px solid #ddd;'>{html.escape(str(r['시트']))}</td>"
