@@ -1,14 +1,20 @@
+# src/reporter.py
+# 온비드 v2.0 통합 Excel(9개 시트) 생성 및 단일 출처(Single Source of Truth) HTML/평문 이메일 발송 모듈
+
+from __future__ import annotations
+
 import html
-import os
 import smtplib
-import ssl
 import urllib.parse
 from datetime import datetime
 from email.message import EmailMessage
-from pathlib import Path
-from typing import Optional, Tuple
+from typing import Dict, List, Tuple
 
+import openpyxl
+from openpyxl.styles import Alignment, Font, PatternFill
 import pandas as pd
+
+from classifier import apply_per_notice_cap
 
 SHEET_ORDER = [
     "00_주목후보_TOP",
@@ -22,215 +28,238 @@ SHEET_ORDER = [
 ]
 
 
-def _build_top_df(df_all: pd.DataFrame, limit: int = 15) -> pd.DataFrame:
-    if df_all.empty or "시트분류" not in df_all.columns:
+def build_verification_links(cltr_mnmt_no: str, addr: str) -> Dict[str, str]:
+    """인간 수행 검증 영역(원문·입지·공법규제·시세)을 지원하는 원클릭 딥링크 6종"""
+    clean_addr = str(addr or "").split(" 제")[0].strip()
+    q_addr = urllib.parse.quote(clean_addr)
+    q_no = urllib.parse.quote(str(cltr_mnmt_no or "").strip())
+
+    return {
+        "온비드_원문": f"https://www.onbid.co.kr/op/cta/cltrdtl/collateralDetailMoveableAssetsList.do?searchCltrMnmtNo={q_no}",
+        "미공_입지분석": f"https://migong.kr/?search={q_addr}",
+        "인포케어_공매검색": f"https://www.infocare.co.kr/main.asp?search={q_addr}",
+        "토지이음_규제확인": f"https://www.eum.go.kr/web/ar/lu/luLandDet.jsp?search={q_addr}",
+        "씨리얼_종합정보": f"https://seereal.lh.or.kr/main.do?search={q_addr}",
+        "네이버부동산_시세": f"https://new.land.naver.com/search?sk={q_addr}",
+    }
+
+
+def build_top_candidates(
+    buckets: Dict[str, List[dict]],
+    top_n: int = 15,
+    per_notice_cap: int = 2,
+) -> pd.DataFrame:
+    """
+    1·2차 권역 유찰 2~4회(정상) 물건에서 동일 공고 상한(2건)을 적용해 주목후보 TOP 선별
+    """
+    pool: List[dict] = []
+    pool.extend(buckets.get("01_1차권역_유찰2~4회", []))
+    pool.extend(buckets.get("02_2차권역_유찰2~4회", []))
+
+    if not pool:
         return pd.DataFrame()
-    return (
-        df_all[df_all["시트분류"].isin(["01_1차권역_유찰2~4회", "02_2차권역_유찰2~4회"])]
-        .sort_values(by=["종합점수(100)", "법인_CapRate(%)"], ascending=[False, False])
-        .head(limit)
-        .reset_index(drop=True)
+
+    # 점수 내림차순, 동일 점수면 Cap Rate 내림차순 정렬
+    pool_sorted = sorted(
+        pool,
+        key=lambda x: (float(x.get("종합점수", 0) or 0), float(x.get("예상_CapRate", 0) or 0)),
+        reverse=True,
     )
+    capped = apply_per_notice_cap(pool_sorted, cap=per_notice_cap)
+    return pd.DataFrame(capped[:top_n])
 
 
-def _format_krw_man(val) -> str:
-    try:
-        n = int(float(val or 0))
-        return f"{n // 10000:,}만" if n > 0 else "-"
-    except (ValueError, TypeError):
-        return "-"
+def attach_links_to_df(df: pd.DataFrame) -> pd.DataFrame:
+    """DataFrame에 6종 원클릭 딥링크 컬럼 부착"""
+    if df is None or df.empty:
+        return pd.DataFrame() if df is None else df
+
+    df = df.copy()
+    link_rows = []
+    for _, row in df.iterrows():
+        no = row.get("관리번호") or row.get("cltrMngNo") or row.get("CLTR_MNMT_NO") or ""
+        addr = row.get("물건명") or row.get("LDNM_ADRS") or row.get("onbidCltrNm") or ""
+        link_rows.append(build_verification_links(str(no), str(addr)))
+
+    link_df = pd.DataFrame(link_rows, index=df.index)
+    for col in link_df.columns:
+        df[col] = link_df[col]
+    return df
 
 
-def _build_onbid_url(mgmt_no: str) -> str:
-    q = urllib.parse.quote(str(mgmt_no or "").strip())
-    return f"https://www.onbid.co.kr/op/cta/cltrdtl/collateralDetailMoveableAssetsList.do?searchCltrMnmtNo={q}" if q else ""
+def build_summary_rows(buckets: Dict[str, List[dict]], top_df: pd.DataFrame) -> List[Tuple[str, int]]:
+    """HTML·평문·엑셀 요약표가 공통으로 사용하는 단일 출처 집계"""
+    rows: List[Tuple[str, int]] = [("00_주목후보_TOP", len(top_df))]
+    for sheet in SHEET_ORDER[1:]:
+        rows.append((sheet, len(buckets.get(sheet, []))))
+    return rows
 
 
-def _build_migong_url(sido: str, sgg: str, name: str) -> str:
-    query = f"{sido} {sgg} {name}".strip()
-    return f"https://migong.kr/?search={urllib.parse.quote(query)}" if query else ""
+def _style_worksheet(ws: openpyxl.worksheet.worksheet.Worksheet) -> None:
+    """헤더 서식·자동 열너비·URL 하이퍼링크 변환"""
+    header_fill = PatternFill(start_color="1F4E78", end_color="1F4E78", fill_type="solid")
+    header_font = Font(color="FFFFFF", bold=True, size=10)
+    link_font = Font(color="0563C1", underline="single", size=10)
+
+    for cell in ws[1]:
+        cell.fill = header_fill
+        cell.font = header_font
+        cell.alignment = Alignment(horizontal="center", vertical="center")
+
+    for row in ws.iter_rows(min_row=2):
+        for cell in row:
+            val = str(cell.value or "")
+            if val.startswith("http://") or val.startswith("https://"):
+                cell.hyperlink = val
+                cell.font = link_font
+                header_name = str(ws.cell(row=1, column=cell.column).value or "링크")
+                cell.value = header_name
+
+    for col in ws.columns:
+        max_len = max((len(str(c.value or "")) for c in col), default=8)
+        ws.column_dimensions[col[0].column_letter].width = min(max(max_len + 3, 12), 45)
 
 
-def save_excel(df_all: pd.DataFrame, summary_df: pd.DataFrame, kst_now: datetime) -> Path:
-    path = Path(f"onbid_v2_{kst_now.strftime('%Y%m%d')}.xlsx")
-    top_df = _build_top_df(df_all, limit=15)
+def export_excel_report(
+    buckets: Dict[str, List[dict]],
+    output_path: str,
+    top_n: int = 15,
+    per_notice_cap: int = 2,
+) -> Tuple[str, pd.DataFrame, List[Tuple[str, int]]]:
+    """9개 시트 통합 Excel 파일 생성"""
+    top_df = attach_links_to_df(build_top_candidates(buckets, top_n=top_n, per_notice_cap=per_notice_cap))
+    summary_rows = build_summary_rows(buckets, top_df)
+    summary_df = pd.DataFrame(summary_rows, columns=["분류 시트", "건수"])
 
-    with pd.ExcelWriter(path, engine="openpyxl") as writer:
+    with pd.ExcelWriter(output_path, engine="openpyxl") as writer:
         summary_df.to_excel(writer, sheet_name="00_단계별요약", index=False)
         top_df.to_excel(writer, sheet_name="00_주목후보_TOP", index=False)
-        for sh in SHEET_ORDER[1:]:
-            sub = df_all[df_all["시트분류"] == sh] if not df_all.empty else pd.DataFrame(columns=df_all.columns)
-            sub.to_excel(writer, sheet_name=sh, index=False)
-    return path
+
+        for sheet in SHEET_ORDER[1:]:
+            raw_list = buckets.get(sheet, [])
+            df_sheet = attach_links_to_df(pd.DataFrame(raw_list)) if raw_list else pd.DataFrame()
+            df_sheet.to_excel(writer, sheet_name=sheet[:31], index=False)
+
+    wb = openpyxl.load_workbook(output_path)
+    for ws in wb.worksheets:
+        _style_worksheet(ws)
+    wb.save(output_path)
+
+    return output_path, top_df, summary_rows
 
 
-def _render_top_html_table(top_df: pd.DataFrame) -> str:
-    if top_df.empty:
-        return (
-            "<div style='padding:12px;background:#f8f9fa;border:1px solid #dee2e6;"
-            "font-size:13px;color:#495057;margin-top:8px;'>"
-            "이번 실행에서 1·2차 권역 유찰 2~4회(주목후보 TOP) 기준을 통과한 물건이 없습니다. "
-            "첨부 엑셀의 03~06 시트를 확인하세요.</div>"
-        )
+def build_email_html(
+    timestamp_str: str,
+    total_count: int,
+    top_df: pd.DataFrame,
+    summary_rows: List[Tuple[str, int]],
+) -> str:
+    """단일 출처(summary_rows, top_df) 기반 HTML 브리핑 본문"""
+    summary_trs = "".join(
+        f"<tr><td style='padding:6px 10px;border:1px solid #d0d7de;'>{html.escape(name)}</td>"
+        f"<td style='padding:6px 10px;border:1px solid #d0d7de;text-align:right;'>{cnt}건</td></tr>"
+        for name, cnt in summary_rows
+    )
 
-    rows_html = []
-    for idx, r in top_df.iterrows():
-        cid = str(r.get("관리번호", ""))
-        name = str(r.get("물건명", ""))
-        sido = str(r.get("시도", ""))
-        sgg = str(r.get("시군구", ""))
-        apsl = float(r.get("감정가(원)", 0) or 0)
-        lowst = float(r.get("최저입찰가(원)", 0) or 0)
-        ratio_pct = f"{(lowst / apsl * 100):.1f}%" if apsl > 0 else "-"
-        usbd = int(r.get("유찰횟수", 0) or 0)
-        rent = _format_krw_man(r.get("예상월세(원)", 0))
-        cap_corp = f"{float(r.get('법인_CapRate(%)', 0) or 0):.2f}%"
-        max_bid = _format_krw_man(r.get("실행상한_MaxBid(법인)", 0))
-        score = int(r.get("종합점수(100)", 0) or 0)
-        viol = str(r.get("위반여부", ""))
-        mismatch = bool(r.get("용도불일치", False))
-        tag = "⚠위반/불일치" if (viol == "Y" or mismatch) else "정상"
-        tag_color = "#c62828" if "위반" in tag else "#1b5e20"
+    top_trs = []
+    for idx, (_, r) in enumerate(top_df.iterrows(), 1):
+        score = r.get("종합점수", "-")
+        status = html.escape(str(r.get("상태", "정상")))
+        no = html.escape(str(r.get("관리번호") or r.get("cltrMngNo") or ""))
+        name = html.escape(str(r.get("물건명") or r.get("onbidCltrNm") or ""))
+        min_bid = r.get("최저가", "-")
+        ratio = r.get("감정비율", "-")
+        usbd = r.get("유찰횟수", "-")
+        rent = r.get("예상월세", "-")
+        cap = r.get("예상_CapRate", "-")
+        max_bid = r.get("실행상한_법인", "-")
 
-        onbid_url = _build_onbid_url(cid)
-        migong_url = _build_migong_url(sido, sgg, name)
+        onbid_url = html.escape(str(r.get("온비드_원문", "")))
+        migong_url = html.escape(str(r.get("미공_입지분석", "")))
+        infocare_url = html.escape(str(r.get("인포케어_공매검색", "")))
 
-        links = []
-        if onbid_url:
-            links.append(f"<a href='{html.escape(onbid_url, quote=True)}' style='color:#1565c0;text-decoration:none;'>온비드</a>")
-        if migong_url:
-            links.append(f"<a href='{html.escape(migong_url, quote=True)}' style='color:#2e7d32;text-decoration:none;'>미공</a>")
-        links_html = " · ".join(links) if links else "-"
-
-        rows_html.append(
-            f"<tr style='border-bottom:1px solid #e0e0e0;'>"
-            f"<td style='padding:6px;border:1px solid #ddd;text-align:center;font-size:12px;'>{idx + 1}</td>"
-            f"<td style='padding:6px;border:1px solid #ddd;font-size:12px;text-align:center;'>"
-            f"<strong>{score}점</strong><br><span style='color:{tag_color};font-size:11px;'>{tag}</span></td>"
-            f"<td style='padding:6px;border:1px solid #ddd;font-size:12px;'>"
-            f"<strong>{html.escape(cid)}</strong><br>"
-            f"{html.escape(sgg)} · {html.escape(name[:40])}{'...' if len(name) > 40 else ''}</td>"
-            f"<td style='padding:6px;border:1px solid #ddd;text-align:right;font-size:12px;white-space:nowrap;'>"
-            f"{_format_krw_man(lowst)}<br><span style='color:#666;font-size:11px;'>감정 {ratio_pct} / 유찰 {usbd}</span></td>"
-            f"<td style='padding:6px;border:1px solid #ddd;text-align:right;font-size:12px;white-space:nowrap;'>"
-            f"월 {rent}<br><strong style='color:#1b5e20;'>Cap {cap_corp}</strong></td>"
-            f"<td style='padding:6px;border:1px solid #ddd;text-align:right;font-size:12px;white-space:nowrap;'>{max_bid}</td>"
-            f"<td style='padding:6px;border:1px solid #ddd;text-align:center;font-size:12px;white-space:nowrap;'>{links_html}</td>"
+        top_trs.append(
+            f"<tr>"
+            f"<td style='padding:6px;border:1px solid #d0d7de;text-align:center;'>{idx}</td>"
+            f"<td style='padding:6px;border:1px solid #d0d7de;'>{score}점<br>{status}</td>"
+            f"<td style='padding:6px;border:1px solid #d0d7de;'><b>{no}</b><br>{name}</td>"
+            f"<td style='padding:6px;border:1px solid #d0d7de;'>{min_bid}<br>감정 {ratio}% / 유찰 {usbd}</td>"
+            f"<td style='padding:6px;border:1px solid #d0d7de;'>월 {rent}<br>Cap {cap}%</td>"
+            f"<td style='padding:6px;border:1px solid #d0d7de;'>{max_bid}</td>"
+            f"<td style='padding:6px;border:1px solid #d0d7de;'>"
+            f"<a href='{onbid_url}'>온비드</a> · "
+            f"<a href='{migong_url}'>미공</a> · "
+            f"<a href='{infocare_url}'>인포케어</a>"
+            f"</td>"
             f"</tr>"
         )
 
-    return (
-        "<table cellspacing='0' cellpadding='0' style='border-collapse:collapse;width:100%;font-size:12px;margin-top:8px;'>"
-        "<thead><tr style='background:#1F4E78;color:#ffffff;'>"
-        "<th style='padding:7px;border:1px solid #ddd;'>#</th>"
-        "<th style='padding:7px;border:1px solid #ddd;'>점수/상태</th>"
-        "<th style='padding:7px;border:1px solid #ddd;text-align:left;'>관리번호 / 물건명</th>"
-        "<th style='padding:7px;border:1px solid #ddd;text-align:right;'>최저가(비율/유찰)</th>"
-        "<th style='padding:7px;border:1px solid #ddd;text-align:right;'>예상월세/Cap</th>"
-        "<th style='padding:7px;border:1px solid #ddd;text-align:right;'>실행상한(법인)</th>"
-        "<th style='padding:7px;border:1px solid #ddd;'>링크</th>"
-        "</tr></thead>"
-        f"<tbody>{''.join(rows_html)}</tbody>"
-        "</table>"
+    top_table = (
+        "".join(top_trs)
+        if top_trs
+        else "<tr><td colspan='7' style='padding:12px;text-align:center;'>조건을 충족하는 주목후보가 없습니다.</td></tr>"
     )
 
-
-def build_email(summary_df: pd.DataFrame, df_all: pd.DataFrame, kst_now: datetime) -> Tuple[str, str, str]:
-    ts = kst_now.strftime("%Y-%m-%d %H:%M")
-    total_cnt = len(df_all)
-    top_df = _build_top_df(df_all, limit=15)
-    top_cnt = len(top_df)
-    subject = f"[온비드 v2 브리핑] {ts} KST | 총 {total_cnt}건 (주목후보 {top_cnt}건)"
-
-    lines = [
-        f"■ 온비드 v2.0 주간 브리핑 ({ts} KST)",
-        f"- 총 분석 건수: {total_cnt}건 / 주목후보 TOP: {top_cnt}건",
-        "",
-        "[1. 시트별 분류 건수]",
-    ]
-    for _, r in summary_df.iterrows():
-        lines.append(f"  · {r['시트']}: {int(r['건수'])}건")
-
-    if not top_df.empty:
-        lines.append("")
-        lines.append("[2. 주목후보 TOP 요약]")
-        for idx, r in top_df.head(10).iterrows():
-            lines.append(
-                f"  {idx + 1}. [{int(r.get('종합점수(100)', 0))}점] {r.get('관리번호')} "
-                f"({r.get('시군구')}) | 최저 {_format_krw_man(r.get('최저입찰가(원)'))} "
-                f"| Cap {float(r.get('법인_CapRate(%)', 0)):.2f}% "
-                f"| 상한 {_format_krw_man(r.get('실행상한_MaxBid(법인)'))}"
-            )
-    lines.append("")
-    lines.append("※ 전체 9개 시트 및 세부 수치는 첨부된 엑셀 파일을 확인하세요.")
-    plain = "\n".join(lines)
-
-    summary_rows_html = "".join(
-        f"<tr>"
-        f"<td style='padding:6px 10px;border:1px solid #ddd;'>{html.escape(str(r['시트']))}</td>"
-        f"<td style='padding:6px 10px;border:1px solid #ddd;text-align:right;'><strong>{int(r['건수'])}건</strong></td>"
-        f"</tr>"
-        for _, r in summary_df.iterrows()
-    )
-    top_table_html = _render_top_html_table(top_df)
-
-    html_body = f"""<!DOCTYPE html>
-<html lang="ko">
-<body style="font-family:'Apple SD Gothic Neo','Malgun Gothic',Arial,sans-serif;max-width:860px;margin:0 auto;padding:16px;color:#222;">
-  <h3 style="margin:0 0 6px;border-bottom:2px solid #1F4E78;padding-bottom:8px;">
-    온비드 v2.0 주간 브리핑 ({html.escape(ts)} KST)
-  </h3>
-  <p style="font-size:13px;color:#555;margin:6px 0 14px;">
-    총 분석: <strong>{total_cnt}건</strong> &nbsp;|&nbsp; 주목후보 TOP: <strong style="color:#1b5e20;">{top_cnt}건</strong>
-  </p>
-
-  <h4 style="margin:14px 0 6px;font-size:14px;color:#1F4E78;">1. 시트별 분류 건수</h4>
-  <table cellspacing="0" cellpadding="0" style="border-collapse:collapse;width:100%;max-width:460px;font-size:13px;">
-    <thead>
-      <tr style="background:#f1f3f4;">
-        <th style="padding:6px 10px;border:1px solid #ddd;text-align:left;">분류 시트</th>
-        <th style="padding:6px 10px;border:1px solid #ddd;text-align:right;">건수</th>
-      </tr>
-    </thead>
-    <tbody>{summary_rows_html}</tbody>
-  </table>
-
-  <h4 style="margin:20px 0 6px;font-size:14px;color:#1F4E78;">2. 주목후보 TOP (1·2차 권역 유찰 2~4회, 최대 15건)</h4>
-  {top_table_html}
-
-  <p style="font-size:12px;color:#666;margin-top:14px;">
-    ※ 전체 물건·위반건축물·비압류/신탁 등 9개 시트 전체 데이터는 첨부된 엑셀 파일(<code>onbid_v2_{kst_now.strftime('%Y%m%d')}.xlsx</code>)을 확인하세요.<br>
-    ※ 최종 입찰 전 반드시 온비드 공매재산명세서·최신 등기부등본·건축물대장 원문을 대조하세요.
-  </p>
-</body>
-</html>"""
-    return subject, plain, html_body
+    return f"""
+    <html><body style="font-family:'Malgun Gothic',Arial,sans-serif;font-size:13px;color:#24292f;">
+      <h2>온비드 v2.0 주간 브리핑 ({html.escape(timestamp_str)})</h2>
+      <p><b>총 분석:</b> {total_count}건 | <b>주목후보 TOP:</b> {len(top_df)}건</p>
+      <h3>1. 시트별 분류 건수</h3>
+      <table style="border-collapse:collapse;margin-bottom:16px;">
+        <tr style="background:#f6f8fa;">
+          <th style="padding:6px 10px;border:1px solid #d0d7de;">분류 시트</th>
+          <th style="padding:6px 10px;border:1px solid #d0d7de;">건수</th>
+        </tr>
+        {summary_trs}
+      </table>
+      <h3>2. 주목후보 TOP (1·2차 권역 유찰 2~4회, 동일 공고 최대 2건)</h3>
+      <table style="border-collapse:collapse;width:100%;">
+        <tr style="background:#f6f8fa;">
+          <th style="padding:6px;border:1px solid #d0d7de;">#</th>
+          <th style="padding:6px;border:1px solid #d0d7de;">점수/상태</th>
+          <th style="padding:6px;border:1px solid #d0d7de;">관리번호/물건명</th>
+          <th style="padding:6px;border:1px solid #d0d7de;">최저가(비율/유찰)</th>
+          <th style="padding:6px;border:1px solid #d0d7de;">예상월세/Cap</th>
+          <th style="padding:6px;border:1px solid #d0d7de;">실행상한(법인)</th>
+          <th style="padding:6px;border:1px solid #d0d7de;">검증링크</th>
+        </tr>
+        {top_table}
+      </table>
+      <p style="margin-top:16px;color:#57606a;font-size:12px;">
+        ※ 전체 물건·토지이음·씨리얼·네이버부동산 딥링크는 첨부된 Excel 파일을 확인하세요.<br>
+        ※ 최종 입찰 전 반드시 온비드 공매재산명세서·최신 등기부등본·건축물대장 원문을 대조하세요.
+      </p>
+    </body></html>
+    """
 
 
-def send_mail(subject: str, plain: str, html_body: str, attachment: Optional[Path] = None) -> None:
-    user = os.environ.get("SMTP_USER", "").strip()
-    pw = os.environ.get("SMTP_PASS", "").strip().replace(" ", "")
-    to_raw = os.environ.get("OVERRIDE_MAIL_TO", "").strip() or os.environ.get("MAIL_TO", "").strip()
-    recipients = [x.strip() for x in to_raw.split(",") if x.strip()]
-    if not (user and pw and recipients):
-        print("[안내] SMTP Secret 미설정으로 메일 발송을 생략합니다.")
-        return
-
+def send_briefing_email(
+    smtp_user: str,
+    smtp_pass: str,
+    mail_to: str,
+    subject: str,
+    html_body: str,
+    attachment_path: str,
+) -> None:
+    """SMTP(Gmail/Naver 자동 판별) 이메일 발송"""
     msg = EmailMessage()
     msg["Subject"] = subject
-    msg["From"] = user
-    msg["To"] = ", ".join(recipients)
-    msg.set_content(plain)
+    msg["From"] = smtp_user
+    msg["To"] = mail_to
+    msg.set_content("HTML 브리핑 본문 및 첨부 Excel 파일을 확인해 주세요.")
     msg.add_alternative(html_body, subtype="html")
-    if attachment and attachment.exists():
-        msg.add_attachment(
-            attachment.read_bytes(),
-            maintype="application",
-            subtype="vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-            filename=attachment.name,
-        )
 
-    with smtplib.SMTP_SSL("smtp.gmail.com", 465, context=ssl.create_default_context(), timeout=30) as s:
-        s.login(user, pw)
-        s.send_message(msg, from_addr=user, to_addrs=recipients)
-    print(f"[완료] 이메일 발송 성공 ({len(recipients)}명)")
+    with open(attachment_path, "rb") as f:
+        data = f.read()
+    filename = attachment_path.split("/")[-1]
+    msg.add_attachment(
+        data,
+        maintype="application",
+        subtype="vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        filename=filename,
+    )
+
+    host = "smtp.naver.com" if "naver.com" in smtp_user.lower() else "smtp.gmail.com"
+    with smtplib.SMTP_SSL(host, 465) as smtp:
+        smtp.login(smtp_user, smtp_pass)
+        smtp.send_message(msg)
