@@ -210,27 +210,27 @@
     "last_seen_dt": ""
   },
   "2021-09224-011": {
-    "last_min_bid": 35552000,
+    "last_min_bid": 31997000,
     "last_usbd_nft": 0,
     "last_seen_dt": "2026-12-28"
   },
   "2021-09224-012": {
-    "last_min_bid": 38370000,
+    "last_min_bid": 34533000,
     "last_usbd_nft": 0,
     "last_seen_dt": "2026-12-28"
   },
   "2021-11721-001": {
-    "last_min_bid": 34000000,
+    "last_min_bid": 30600000,
     "last_usbd_nft": 0,
     "last_seen_dt": "2026-12-28"
   },
   "2023-04134-002": {
-    "last_min_bid": 13565000,
+    "last_min_bid": 12209000,
     "last_usbd_nft": 10,
     "last_seen_dt": "2026-12-28"
   },
   "2023-06186-026": {
-    "last_min_bid": 16060000,
+    "last_min_bid": 14454000,
     "last_usbd_nft": 0,
     "last_seen_dt": "2026-12-28"
   },
@@ -507,6 +507,11 @@
   "2026-18771-001": {
     "last_min_bid": 238500000,
     "last_usbd_nft": 0,
+    "last_seen_dt": "2026-12-28"
+  },
+  "2024-1100-086433": {
+    "last_min_bid": 450000000,
+    "last_usbd_nft": 3,
     "last_seen_dt": "2026-12-28"
   }
 }
