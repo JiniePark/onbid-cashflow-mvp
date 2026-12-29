@@ -258,5 +258,15 @@
     "last_min_bid": 34287000,
     "last_usbd_nft": 0,
     "last_seen_dt": "2026-12-28"
+  },
+  "2026-0700-040841": {
+    "last_min_bid": 35000000,
+    "last_usbd_nft": 14,
+    "last_seen_dt": "20261229"
+  },
+  "2026-1100-064443": {
+    "last_min_bid": 500000000,
+    "last_usbd_nft": 0,
+    "last_seen_dt": "20261229"
   }
 }
